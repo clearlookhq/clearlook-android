@@ -6,6 +6,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -22,13 +23,20 @@ import dev.clearlook.internal.Crashes
 import dev.clearlook.internal.Device
 import dev.clearlook.internal.DiskQueue
 import dev.clearlook.internal.Events
+import dev.clearlook.internal.Dedupe
 import dev.clearlook.internal.HttpTransport
+import dev.clearlook.internal.Installs
 import dev.clearlook.internal.Json
+import dev.clearlook.internal.LinkClient
+import dev.clearlook.internal.Referrals
+import dev.clearlook.internal.Links
 import dev.clearlook.internal.Ndk
 import dev.clearlook.internal.Sender
 import dev.clearlook.internal.State
 import dev.clearlook.internal.Store
 import dev.clearlook.internal.Watchdog
+import com.android.installreferrer.api.InstallReferrerClient
+import com.android.installreferrer.api.InstallReferrerStateListener
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
@@ -47,10 +55,16 @@ import java.util.concurrent.TimeUnit
  * crash or slow the app: every call is wrapped, and all the work runs on one background thread.
  */
 object Clearlook {
-    const val VERSION = "0.0.1"
+    const val VERSION = "0.0.3"
     private const val TAG = "Clearlook"
 
     @Volatile private var engine: Engine? = null
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    internal fun engineNow(): Engine? = engine
+
+    /** a callback for the app, on the main thread, never throwing into it */
+    internal fun onMain(f: () -> Unit) { mainHandler.post { try { f() } catch (t: Throwable) { Log.w(TAG, "a link callback threw", t) } } }
 
     @JvmStatic @JvmOverloads
     fun init(context: Context, key: String, options: ClearlookOptions = ClearlookOptions()) = safe {
@@ -70,6 +84,13 @@ object Clearlook {
     @JvmStatic fun identify(userId: String) = safe { engine?.identify(userId) }
 
     @JvmStatic fun reset() = safe { engine?.reset() }
+
+    /**
+     * The person using the app, by your app's own id (never an email or phone number), after
+     * sign-up or log-in. It links analytics to them (as [identify] does, hashed) and, when an
+     * invite link opened the app, records who invited them (the referral kit).
+     */
+    @JvmStatic fun setUserId(userId: String) = safe { engine?.setUserId(userId) }
 
     @JvmStatic @JvmOverloads
     fun setConsent(analytics: Boolean = true, replay: Boolean = false, identify: Boolean = false) = safe { engine?.consent(analytics, identify) }
@@ -98,6 +119,30 @@ object Clearlook {
         throw RuntimeException("Clearlook test crash: this is supposed to happen")
     }
 
+    /**
+     * Clearlook links that open the app: right away, or after the person installed the app from
+     * one (Google Play's install referrer). A link that arrives before this is set waits for it.
+     */
+    @JvmStatic fun onLink(listener: (ClearlookLink) -> Unit) = safe { engine?.onLink(listener) }
+
+    /** for activities that get new links while running (launchMode singleTop or singleTask): call from onNewIntent */
+    @JvmStatic fun handleIntent(intent: Intent?) = safe { engine?.handleIntent(intent, null) }
+
+    /**
+     * The same, with the app that opened it (Activity.getReferrer()), so an open an AI assistant
+     * handed over (Gemini, ChatGPT, Claude, Perplexity, Google Assistant) is counted as theirs.
+     */
+    @JvmStatic fun handleIntent(intent: Intent?, referrer: Uri?) = safe { engine?.handleIntent(intent, referrer?.toString()) }
+
+    /**
+     * An AI assistant opened the app without a link, and the platform said so: an App Action
+     * (Google Assistant, Gemini) or another app's hand-off. source is one of siri, chatgpt, claude,
+     * gemini, perplexity, copilot, google_assistant, alexa, meta_ai, other; action names what it asked
+     * for, OpenOrder. Recorded as an open from that assistant; the person's words are never sent.
+     */
+    @JvmStatic @JvmOverloads fun assistantOpen(source: String, action: String? = null, path: String? = null, via: String = "app_action") =
+        safe { engine?.assistantOpen(source, action, path, via) }
+
     /** a link the app opened itself: a contact link records its channel */
     @JvmStatic fun contactTapped(url: String) = safe { engine?.contact(url) }
 
@@ -125,6 +170,7 @@ private class Prefs(context: Context) : Store {
 }
 
 internal class Engine(private val app: Application, key: String, private val o: ClearlookOptions) {
+    companion object { const val HANDLED = "dev.clearlook.link_handled" }
     private val io: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "clearlook").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
     val state = State(Prefs(app))
     val debug = o.debug ?: ((app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
@@ -135,6 +181,25 @@ internal class Engine(private val app: Application, key: String, private val o: 
     private val queue = DiskQueue(File(dir, "queue.jsonl"))
     private val crashFiles = CrashFiles(File(dir, "crashes"))
     private val sender = Sender(queue, HttpTransport(o.host, key, app.packageName, sdk), state)
+    private val links = LinkClient(o.host, key, app.packageName, sdk)
+    // DL-21: the referral kit's memory; its calls go out on the background thread
+    private val referrals = Referrals(Prefs(app)) { link, click, user, event -> links.referral(link, click, user, event) }
+    private var linkListener: ((ClearlookLink) -> Unit)? = null
+    private var pendingLink: ClearlookLink? = null
+    // DL-10, all on the main thread: the opening link, who waits for it, and every listener
+    private val listeners = mutableListOf<(ClearlookLink) -> Unit>()
+    private var initial: ClearlookLink? = null
+    private var initialDone = false
+    private val initialWaiters = mutableListOf<(ClearlookLink?) -> Unit>()
+    // the same link handed over twice (the SDK and a wrapper both saw it): resolved and recorded once
+    private var lastUrl: String? = null
+    private var lastAt = 0L
+    @Volatile private var lastLink: ClearlookLink? = null
+    // DL-24: a link handed over twice within 2 s reaches the app once; the install result, kept
+    private val dedupe = Dedupe { SystemClock.elapsedRealtime() }
+    private val prefs = Prefs(app)
+    private var installResult: InstallResult? = null
+    private val installWaiters = mutableListOf<(InstallResult) -> Unit>()
     private val main = Handler(Looper.getMainLooper())
     private var started = 0
     private var foregroundAt = 0L
@@ -158,12 +223,16 @@ internal class Engine(private val app: Application, key: String, private val o: 
         io.execute {
             events.device = device()
             events.network = network()
-            if (state.firstOpen()) record("\$install", mapOf("store" to installer()))
+            if (state.firstOpen()) installReferrer { ref -> io.execute { firstInstall(ref) } }
+            else settleInstall(Installs.load(prefs) ?: Installs.notFirstLaunch, save = false)
             state.updatedFrom(events.device.appVersion, events.device.appBuild)?.let { (v, b) ->
                 record("\$app_update", mapOf("previous_version" to v, "previous_build" to b))
             }
             sendCrashes()
         }
+        main.postDelayed({ settleInitial(null) }, ClearlookLinks.LAUNCH_WINDOW_MS)
+        // the referrer gives up after 5 s and the server after 10 s; this only guards against a hang
+        main.postDelayed({ settleInstall(InstallResult.Unavailable(InstallResult.NETWORK, "No answer about this install within 30 seconds."), save = false) }, 30_000)
         io.scheduleWithFixedDelay({ tick() }, o.flushIntervalSec.toLong(), o.flushIntervalSec.toLong(), TimeUnit.SECONDS)
         if (o.crashes) {
             watchdog = Watchdog({ main.post(it) }, { Looper.getMainLooper().thread.stackTrace }, { ms, stack -> freeze(ms, stack) }, o.anrThresholdMs)
@@ -171,7 +240,7 @@ internal class Engine(private val app: Application, key: String, private val o: 
         }
     }
 
-    private fun tick() { try { sender.flush(); sendCrashes() } catch (_: Throwable) {} }
+    private fun tick() { try { sender.flush(); sendCrashes(); if (!state.optedOut) referrals.sync() } catch (_: Throwable) {} }
     fun flushSoon() { io.execute { tick() } }
 
     /** every event goes through here, on the background thread */
@@ -206,7 +275,33 @@ internal class Engine(private val app: Application, key: String, private val o: 
         io.execute { record("\$identify", mapOf("user_id" to v)) }
     }
 
-    fun reset() { events.userId = null }
+    fun reset() { events.userId = null; referrals.forgetUser() }
+
+    /* ── DL-21: the referral kit ── */
+
+    fun setUserId(id: String) {
+        identify(id)
+        if (id.isBlank() || state.optedOut) return
+        io.execute { referrals.user(id); referrals.sync() }
+    }
+
+    fun createInviteLink(p: LinkParams, cb: (String?) -> Unit) = invite(Links.buildLongLink(p), cb)
+
+    fun invite(long: String, cb: (String?) -> Unit) {
+        io.execute {
+            val user = referrals.userId
+            val url = if (user == null) {
+                Log.w("Clearlook", "createInviteLink: call Clearlook.setUserId first, so the link knows whose invite it is")
+                null
+            } else try { links.invite(user, long) } catch (_: Throwable) { null }
+            Clearlook.onMain { cb(url) }
+        }
+    }
+
+    fun qualifyReferral(event: String) {
+        if (state.optedOut) return
+        io.execute { referrals.qualify(event); referrals.sync() }
+    }
     fun consent(analytics: Boolean, identify: Boolean) { this.analytics = analytics; this.identifyOk = identify; if (!identify) events.userId = null }
     fun optOut(out: Boolean) { state.optedOut = out; if (out) io.execute { queue.clear() } }
 
@@ -216,6 +311,210 @@ internal class Engine(private val app: Application, key: String, private val o: 
         crumbs.add("contact", ch)
         io.execute { record("\$contact", mapOf("channel" to ch, "screen" to events.screen)) }
     }
+
+    /* ── links (Master Plan MP-4) ── */
+
+    fun onLink(l: (ClearlookLink) -> Unit) {
+        main.post {
+            linkListener = l
+            pendingLink?.let { pendingLink = null; l(it) }
+        }
+    }
+
+    fun handleIntent(i: Intent?, referrer: String?) {
+        if (i == null || i.action != Intent.ACTION_VIEW) return
+        val data = i.data?.toString() ?: return
+        // once per intent: the extra survives the activity being recreated
+        if (i.getBooleanExtra(HANDLED, false) || !Links.candidate(data, o.linkDomains)) return
+        i.putExtra(HANDLED, true)
+        // DL-45: the app that opened this link, when Android passes it (the referrer, or the extra)
+        val from = referrer ?: (try { i.getStringExtra(Intent.EXTRA_REFERRER_NAME) } catch (_: Throwable) { null })
+        handleUrl(data, null, Links.assistantOf(from))
+    }
+
+    fun assistantOpen(source: String, action: String?, path: String?, via: String) {
+        val s = source.trim().lowercase()
+        record("\$deep_link", mapOf("assistant" to s, "assistant_via" to via, "assistant_action" to action?.take(80), "path" to (path ?: "/").take(200), "deferred" to false))
+    }
+
+    /* ── DL-10: the shared links API ── */
+
+    fun handleUrl(url: String, cb: ((ClearlookLink?) -> Unit)?, assistant: String? = null) {
+        if (!Links.candidate(url, o.linkDomains)) { Clearlook.onMain { cb?.invoke(null) }; return }
+        val again = synchronized(this) {
+            val t = SystemClock.elapsedRealtime()
+            val seen = url == lastUrl && t - lastAt < 2_000
+            lastUrl = url; lastAt = t
+            seen
+        }
+        if (again) {
+            // already resolved (or on its way): hand over the same link, recorded once
+            io.execute { Clearlook.onMain { cb?.invoke(lastLink) } }
+            return
+        }
+        io.execute {
+            val m = links.resolve("url" to url)
+            if (m == null) Clearlook.onMain { cb?.invoke(null) } else deliver(m, false, null, cb, assistant)
+        }
+    }
+
+    fun initialLink(cb: (ClearlookLink?) -> Unit) {
+        main.post { if (initialDone) Clearlook.onMain { cb(initial) } else initialWaiters.add(cb) }
+    }
+
+    /** DL-24: where this install came from; waits for the first launch to find out */
+    fun getInstallResult(cb: (InstallResult) -> Unit) {
+        main.post { val r = installResult; if (r != null) Clearlook.onMain { cb(r) } else installWaiters.add(cb) }
+    }
+
+    /** any thread: the first answer wins and, unless it was read back, is kept for later launches */
+    private fun settleInstall(r: InstallResult, save: Boolean = true) {
+        main.post {
+            if (installResult != null) return@post
+            installResult = r
+            if (save) io.execute { try { Installs.save(prefs, r) } catch (_: Throwable) {} }
+            val w = installWaiters.toList()
+            installWaiters.clear()
+            w.forEach { f -> Clearlook.onMain { f(r) } }
+        }
+    }
+
+    fun addLinkListener(l: (ClearlookLink) -> Unit) {
+        main.post {
+            listeners.add(l)
+            pendingLink?.let { p -> pendingLink = null; Clearlook.onMain { l(p) } }
+        }
+    }
+
+    fun removeLinkListener(l: (ClearlookLink) -> Unit) { main.post { listeners.remove(l) } }
+
+    fun createLink(p: LinkParams, cb: (String) -> Unit) = shorten(Links.buildLongLink(p), cb)
+
+    fun shorten(long: String, cb: (String) -> Unit) {
+        io.execute {
+            val s = try { links.shorten(long) } catch (_: Throwable) { null }
+            Clearlook.onMain { cb(s ?: long) }
+        }
+    }
+
+    /** main thread: the first link (or none, after the launch window) settles getInitialLink */
+    private fun settleInitial(l: ClearlookLink?) {
+        if (initialDone) return
+        initialDone = true
+        initial = l
+        val w = initialWaiters.toList()
+        initialWaiters.clear()
+        w.forEach { f -> Clearlook.onMain { f(l) } }
+    }
+
+    /** what Play's install referrer said: the referrer, when the link was clicked, or why there's none */
+    private class Referrer(val value: String?, val clickSeconds: Long, val missing: String?)
+
+    /** Play's install referrer, read once on first launch; never more than 5 seconds */
+    private fun installReferrer(done: (Referrer) -> Unit) {
+        val once = java.util.concurrent.atomic.AtomicBoolean(false)
+        val finish = { r: Referrer -> if (once.compareAndSet(false, true)) done(r) }
+        try {
+            val c = InstallReferrerClient.newBuilder(app).build()
+            c.startConnection(object : InstallReferrerStateListener {
+                override fun onInstallReferrerSetupFinished(code: Int) {
+                    val r = when (code) {
+                        InstallReferrerClient.InstallReferrerResponse.OK -> try {
+                            val d = c.installReferrer
+                            Referrer(d.installReferrer, d.referrerClickTimestampSeconds, null)
+                        } catch (_: Throwable) { Referrer(null, 0, "error") }
+                        InstallReferrerClient.InstallReferrerResponse.FEATURE_NOT_SUPPORTED -> Referrer(null, 0, "not_supported")
+                        InstallReferrerClient.InstallReferrerResponse.SERVICE_UNAVAILABLE -> Referrer(null, 0, "unavailable")
+                        else -> Referrer(null, 0, "error")
+                    }
+                    try { c.endConnection() } catch (_: Throwable) {}
+                    finish(r)
+                }
+                override fun onInstallReferrerServiceDisconnected() { finish(Referrer(null, 0, "unavailable")) }
+            })
+            io.schedule({ finish(Referrer(null, 0, "timeout")) }, 5, TimeUnit.SECONDS)
+        } catch (_: Throwable) {
+            finish(Referrer(null, 0, "not_supported")) // no Play Store on this phone
+        }
+    }
+
+    /** $install carries the link it came from (checked by the server first) and the signing key
+     *  (so "Test my setup" can spot a missing one) */
+    private fun firstInstall(ref: Referrer) {
+        val token = Links.tokenOf(ref.value)
+        val props = mutableMapOf<String, Any?>("store" to installer())
+        signing()?.let { props["signing_sha256"] = it }
+        ref.missing?.let { props["referrer"] = it }
+        var m: Map<String, Any?>? = null
+        var code = 0
+        if (token != null) {
+            val (c, answer) = links.resolveInstallStatus(token, ref.clickSeconds)
+            code = c
+            m = if (c in 200..299) answer else null
+            props["link_id"] = token.substringBefore('.')
+            props["click_id"] = token.substringAfter('.', "")
+            if (m?.get("first") == false) props["link_replay"] = true
+        }
+        record("\$install", props)
+        settleInstall(Installs.decide(ref.missing, token != null, code, m?.let { linkOf(it, true) }, emulator(), installer() == "play"))
+        if (token != null && m != null) deliver(m, true, token.substringAfter('.', ""))
+    }
+
+    private fun emulator(): Boolean = try {
+        Installs.isEmulator(Build.FINGERPRINT ?: "", Build.MODEL ?: "", Build.MANUFACTURER ?: "", Build.HARDWARE ?: "", Build.PRODUCT ?: "", Build.BRAND ?: "", Build.DEVICE ?: "")
+    } catch (_: Throwable) { false }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun linkOf(m: Map<String, Any?>, deferred: Boolean): ClearlookLink? {
+        val id = m["link_id"] as? String ?: return null
+        val utm = (m["utm"] as? Map<String, Any?>)?.mapValues { it.value?.toString() ?: "" } ?: emptyMap()
+        return ClearlookLink(m["url"] as? String ?: "", m["path"] as? String ?: "/", id, utm, m["campaign"] as? String ?: "", deferred)
+    }
+
+    private fun deliver(m: Map<String, Any?>, deferred: Boolean, click: String?, cb: ((ClearlookLink?) -> Unit)? = null, assistant: String? = null) {
+        val id = m["link_id"] as? String ?: return Clearlook.onMain { cb?.invoke(null) }
+        val path = m["path"] as? String ?: "/"
+        // the same link again within 2 s (a router and the SDK both firing): handed over once, recorded once
+        if (!dedupe.first(id + "|" + (click ?: m["click_id"] as? String ?: "") + "|" + path)) {
+            val same = lastLink
+            Clearlook.onMain { cb?.invoke(same) }
+            return
+        }
+        referrals.opened(m, click ?: m["click_id"] as? String)
+        val old = Links.tooOld(events.device.appBuild, m["min_version"] as? String)
+        val props = mutableMapOf<String, Any?>("link_id" to id, "click_id" to click, "deferred" to deferred, "path" to path.take(200), "update_needed" to old)
+        if (assistant != null) { props["assistant"] = assistant; props["assistant_via"] = "handoff" }
+        record("\$deep_link", props)
+        if (old) { main.post { openStore() }; Clearlook.onMain { cb?.invoke(null) }; return }
+        val link = linkOf(m, deferred) ?: return Clearlook.onMain { cb?.invoke(null) }
+        lastLink = link
+        main.post {
+            settleInitial(link)
+            val l = linkListener
+            if (l == null && listeners.isEmpty()) pendingLink = link
+            l?.let { f -> Clearlook.onMain { f(link) } }
+            listeners.toList().forEach { f -> Clearlook.onMain { f(link) } }
+            cb?.let { f -> Clearlook.onMain { f(link) } }
+        }
+    }
+
+    private fun openStore() {
+        val pkg = app.packageName
+        for (u in listOf("market://details?id=$pkg", "https://play.google.com/store/apps/details?id=$pkg")) {
+            try { app.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (_: Throwable) {}
+        }
+    }
+
+    private fun signing(): String? = try {
+        val pm = app.packageManager
+        val der = if (Build.VERSION.SDK_INT >= 28) {
+            val si = pm.getPackageInfo(app.packageName, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo
+            if (si == null) null else (if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory)?.lastOrNull()?.toByteArray()
+        } else {
+            @Suppress("DEPRECATION") pm.getPackageInfo(app.packageName, PackageManager.GET_SIGNATURES).signatures?.firstOrNull()?.toByteArray()
+        }
+        der?.let { Links.fingerprint(it) }
+    } catch (_: Throwable) { null }
 
     /* ── crashes ── */
 
@@ -344,7 +643,7 @@ internal class Engine(private val app: Application, key: String, private val o: 
             }
         }
 
-        override fun onActivityCreated(a: Activity, b: Bundle?) {}
+        override fun onActivityCreated(a: Activity, b: Bundle?) { if (b == null) handleIntent(a.intent, try { a.referrer?.toString() } catch (_: Throwable) { null }) }
         override fun onActivityPaused(a: Activity) {}
         override fun onActivitySaveInstanceState(a: Activity, b: Bundle) {}
         override fun onActivityDestroyed(a: Activity) {}

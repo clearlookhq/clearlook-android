@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "dev.clearlook"
-version = "0.0.1"
+version = "0.0.3"
 
 android {
     namespace = "dev.clearlook"
@@ -31,6 +31,8 @@ dependencies {
     // only seen when the app already has them: no dependency is added to the app
     compileOnly("androidx.fragment:fragment:1.8.5")
     compileOnly("androidx.navigation:navigation-runtime:2.8.5")
+    // Google Play's install referrer: carries the link to the first launch after an install
+    implementation("com.android.installreferrer:installreferrer:2.2")
     testImplementation("junit:junit:4.13.2")
 }
 

@@ -20,4 +20,6 @@ data class ClearlookOptions @JvmOverloads constructor(
     val debug: Boolean? = null,
     /** set by wrappers such as Flutter: "flutter/1.0.0" */
     val wrapper: String? = null,
+    /** your Clearlook link domains (go.yourapp.com); empty asks the server about any https link that opens the app */
+    val linkDomains: List<String> = emptyList(),
 )

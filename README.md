@@ -4,7 +4,7 @@ Who uses your app, which screens they visit, where it crashes or freezes, and wh
 WhatsApp you, next to your website, in [Clearlook](https://clearlook.dev). About 90 KB in a release app.
 
 ```kotlin
-dependencies { implementation("dev.clearlook:android:0.0.1") }
+dependencies { implementation("dev.clearlook:android:0.0.3") }
 
 class App : Application() {
   override fun onCreate() { super.onCreate(); Clearlook.init(this, "pk_live_...") }
